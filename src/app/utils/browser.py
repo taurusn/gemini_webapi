@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Optional, Literal, Dict, Any
 from app.config import CONFIG
 
+# Try to import pycookiecheat for better Chrome v20 support
+try:
+    import pycookiecheat
+    HAS_PYCOOKIECHEAT = True
+except ImportError:
+    HAS_PYCOOKIECHEAT = False
+    logging.debug("pycookiecheat not available")
+
 # Windows-specific imports for cookie decryption
 if platform.system().lower() == "windows":
     try:
@@ -165,8 +173,9 @@ class CrossPlatformCookieExtractor:
             # Extract components
             version = encrypted_value[:3]
             logger.info(f"Cookie encryption version: {version}")
-            
-            if version != b'v10' and version != b'v11':
+
+            # Check if it's an older version that needs DPAPI
+            if version != b'v10' and version != b'v11' and version != b'v20':
                 # Try old DPAPI method for older Chrome versions
                 logger.info("Trying DPAPI decryption for older Chrome")
                 try:
@@ -177,13 +186,22 @@ class CrossPlatformCookieExtractor:
                 except Exception as e:
                     logger.warning(f"DPAPI decryption failed: {e}")
                     return None
-            
-            nonce = encrypted_value[3:15]
-            ciphertext = encrypted_value[15:-16]
-            tag = encrypted_value[-16:]
-            
+
+            # Chrome v20 uses a different format with 96-bit nonce
+            if version == b'v20':
+                nonce = encrypted_value[3:15]  # 12 bytes nonce
+                ciphertext_and_tag = encrypted_value[15:]
+                # For v20, the tag is embedded at the end
+                ciphertext = ciphertext_and_tag[:-16]
+                tag = ciphertext_and_tag[-16:]
+            else:
+                # v10/v11 format
+                nonce = encrypted_value[3:15]
+                ciphertext = encrypted_value[15:-16]
+                tag = encrypted_value[-16:]
+
             logger.info(f"AES-GCM components - nonce: {len(nonce)}, ciphertext: {len(ciphertext)}, tag: {len(tag)}")
-            
+
             # Decrypt using AES-GCM
             cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
             decrypted = cipher.decrypt_and_verify(ciphertext, tag)
@@ -322,11 +340,53 @@ class CrossPlatformCookieExtractor:
             logger.error(f"Failed to extract Chromium cookies directly: {e}")
             return None
     
+    def _try_pycookiecheat(self, browser_name: str) -> Optional[Any]:
+        """Try to get cookies using pycookiecheat library (best for Chrome v20)"""
+        if not HAS_PYCOOKIECHEAT or browser_name not in ["chrome", "edge", "brave"]:
+            return None
+
+        try:
+            logger.info(f"Trying pycookiecheat for {browser_name}")
+            # pycookiecheat works with Chrome/Chromium-based browsers
+            cookies = pycookiecheat.chrome_cookies("https://gemini.google.com")
+
+            if cookies:
+                # Convert dict to cookie objects
+                cookie_list = []
+                for name, value in cookies.items():
+                    if name in ["__Secure-1PSID", "__Secure-1PSIDTS"]:
+                        cookie_obj = type('Cookie', (), {
+                            'name': name,
+                            'value': value,
+                            'domain': '.google.com',
+                            'path': '/',
+                            'expires': None,
+                            'secure': True,
+                            'httponly': True
+                        })()
+                        cookie_list.append(cookie_obj)
+                        logger.info(f"pycookiecheat found cookie: {name}")
+
+                if cookie_list:
+                    return cookie_list
+
+        except Exception as e:
+            logger.warning(f"pycookiecheat failed for {browser_name}: {e}")
+
+        return None
+
     def get_cookies_with_fallback(self, browser_name: str) -> Optional[Any]:
         """Get cookies with multiple fallback methods"""
         logger.info(f"Attempting to get cookies from {browser_name} with fallback methods")
-        
-        # Method 1: Try browser_cookie3 first (works well on Linux)
+
+        # Method 0: Try pycookiecheat first (best for Chrome v20)
+        if browser_name in ["chrome", "edge", "brave"]:
+            cookies = self._try_pycookiecheat(browser_name)
+            if cookies:
+                logger.info(f"Successfully retrieved cookies using pycookiecheat for {browser_name}")
+                return cookies
+
+        # Method 1: Try browser_cookie3 (works well on Linux)
         cookies = self._try_browser_cookie3(browser_name)
         if cookies:
             logger.info(f"Successfully retrieved cookies using browser_cookie3 for {browser_name}")
